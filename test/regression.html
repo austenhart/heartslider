@@ -1,0 +1,276 @@
+<!DOCTYPE html>
+<html lang="en">
+	<head>
+		<meta charset="utf-8" />
+		<title>HeartSlider regression tests</title>
+		<link rel="stylesheet" href="../src/heartslider.css" />
+		<style>
+			body { font: 14px/1.4 system-ui, sans-serif; margin: 2em; }
+			#stage { display: flex; gap: 8px; flex-wrap: wrap; }
+			#stage .heart-slideshow { height: 60px; width: 100px; }
+			.heart-slide { color: #fff; font-weight: bold; padding: 4px; }
+			.heart-slide:nth-child(4n + 1) { background: #b33; }
+			.heart-slide:nth-child(4n + 2) { background: #3a3; }
+			.heart-slide:nth-child(4n + 3) { background: #33b; }
+			.heart-slide:nth-child(4n + 4) { background: #a3a; }
+			.pass { color: #2a7a2a; }
+			.fail { color: #c00; font-weight: bold; }
+		</style>
+	</head>
+	<body>
+		<h1>HeartSlider regression tests</h1>
+		<p>Open this page in a browser. Takes about 10 seconds. The tab title shows the result.</p>
+		<div id="stage"></div>
+		<ol id="results"></ol>
+
+		<script src="../src/heartslider.js"></script>
+		<script>
+			const stage = document.getElementById("stage");
+			const resultsList = document.getElementById("results");
+			const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+			const live = [];
+
+			function makeSlider(options = {}, count = 4) {
+				const el = document.createElement("div");
+				el.className = "heart-slideshow";
+				for (let i = 0; i < count; i++) {
+					const slide = document.createElement("div");
+					slide.className = "heart-slide";
+					slide.textContent = String(i);
+					el.appendChild(slide);
+				}
+				stage.appendChild(el);
+				const slider = new HeartSlider(
+					Object.assign(
+						{ slideshow: el, progressive: 0, paused: true, delay: 200, transition: 400, manualTransition: 100, keyboard: false, swipe: false },
+						options,
+					),
+				);
+				live.push(slider);
+				return slider;
+			}
+			/* Wait out the init: the no-progressive kickstart runs after 100ms */
+			const settle = () => wait(150);
+
+			function assert(condition, message) {
+				if (!condition) throw new Error(message);
+			}
+
+			/* visibilityState can't be changed in a real tab, so it is faked for issue 5 */
+			let fakeVisibility = null;
+			Object.defineProperty(document, "visibilityState", {
+				configurable: true,
+				get: () => fakeVisibility || "visible",
+			});
+			function setVisibility(state) {
+				fakeVisibility = state;
+				document.dispatchEvent(new Event("visibilitychange"));
+			}
+
+			const tests = [
+				[
+					"#1 pause(); goTo(current); pause(); then resume() advances",
+					async () => {
+						const s = makeSlider();
+						await settle();
+						s.pause();
+						s.goTo(0);
+						s.pause();
+						assert(!s.transitioning, "transitioning stuck after goTo(current)");
+						s.resume();
+						assert(s.index === 1, "resume() did not step: index " + s.index);
+						await wait(200 + 400 + 150);
+						assert(s.index === 2, "autoplay did not keep going: index " + s.index);
+					},
+				],
+				[
+					"#1 goTo(current) on its own leaves no stale transition",
+					async () => {
+						const s = makeSlider();
+						await settle();
+						assert(s.goTo(0) === false, "goTo(current) should report nothing changed");
+						await wait(50);
+						assert(!s.transitioning, "transitioning was left set");
+						s.resume();
+						assert(s.index === 1, "resume() was refused: index " + s.index);
+					},
+				],
+				[
+					"#1 resume() clears a stale transitioning flag",
+					async () => {
+						const s = makeSlider();
+						await settle();
+						/* Simulate the old stuck state directly */
+						s.transitioning = true;
+						s.transitionStartTime = Date.now() - 5000;
+						s.transitionDuration = 400;
+						s.resume();
+						assert(s.index === 1, "stale flag blocked resume(): index " + s.index);
+					},
+				],
+				[
+					"#2 pause() while already paused clears what goTo() started",
+					async () => {
+						const s = makeSlider();
+						await settle();
+						s.goTo(1);
+						await wait(50);
+						assert(s.transitioning && s.transitionEndTimer !== undefined, "setup: expected a fade in progress");
+						s.pause();
+						assert(!s.transitioning, "transitioning still set after pause()");
+						assert(s.transitionEndTimer === undefined && s.overlapTimer === undefined, "transition timers survived pause()");
+					},
+				],
+				[
+					"#2 a second pause() does not cancel the init kickstart",
+					async () => {
+						const s = makeSlider();
+						s.pause();
+						await settle();
+						assert(s.slideshowSelector.classList.contains("progressive-loading-disabled"), "kickstart was cancelled, slideshow stays invisible");
+					},
+				],
+				[
+					"#3 goTo(1) then resume() at once: the step waits for the fade, not a whole interval",
+					async () => {
+						const s = makeSlider({ delay: 1000, transition: 400 });
+						await settle();
+						const startedAt = Date.now();
+						s.goTo(1);
+						s.resume();
+						assert(s.index === 1, "should not step before the fade ends");
+						await wait(200);
+						assert(s.index === 1, "stepped in the middle of the fade");
+						while (s.index === 1 && Date.now() - startedAt < 1600) await wait(10);
+						const landedAfter = Date.now() - startedAt;
+						assert(s.index === 2, "never stepped");
+						assert(landedAfter < 700, "step took " + landedAfter + "ms, expected about 400ms (an interval would be 1400ms)");
+					},
+				],
+				[
+					"#4 goTo(i, { instant: true }) shows the slide in the same tick",
+					async () => {
+						const s = makeSlider();
+						await settle();
+						assert(s.goTo(2, { instant: true }) === true, "instant goTo returned false");
+						assert(s.index === 2 && !s.transitioning, "index/transitioning wrong after instant goTo");
+						const slide = s.slides[2];
+						assert(slide.classList.contains("active"), "target not active");
+						assert(getComputedStyle(slide).opacity === "1", "target opacity " + getComputedStyle(slide).opacity);
+						s.slides.forEach((other, i) => {
+							if (i !== 2) assert(other.style.display === "none" && !other.classList.contains("active"), "slide " + i + " still showing");
+						});
+					},
+				],
+				[
+					"#4 instant goTo cuts a running fade short, and autoplay carries on",
+					async () => {
+						const s = makeSlider();
+						await settle();
+						s.goTo(3);
+						await wait(100);
+						s.goTo(0, { instant: true });
+						assert(getComputedStyle(s.slides[0]).opacity === "1", "slide 0 not fully shown");
+						assert(s.slides[3].style.display === "none", "slide 3 still showing");
+						await wait(500);
+						assert(s.slides[3].style.display === "none" && !s.slides[3].classList.contains("active"), "slide 3 came back after the jump");
+						assert(s.slideshowSelector.querySelectorAll(".active").length === 1, "more than one active slide");
+						s.resume();
+						assert(s.index === 1, "resume() after instant jump did not step");
+					},
+				],
+				[
+					"#5 the tab coming back does not restart a slider paused from outside",
+					async () => {
+						const s = makeSlider({ pauseOnInactiveWindow: true });
+						await settle();
+						s.resume();
+						await wait(50);
+						s.pause();
+						const indexAtPause = s.index;
+						setVisibility("hidden");
+						await wait(20);
+						setVisibility("visible");
+						await wait(900);
+						assert(s.settings.paused === true, "slider was resumed by the visibility change");
+						assert(s.index === indexAtPause, "slider moved on: " + indexAtPause + " -> " + s.index);
+					},
+				],
+				[
+					"#5 the tab coming back still resumes a slider the hidden tab paused",
+					async () => {
+						const s = makeSlider({ pauseOnInactiveWindow: true });
+						await settle();
+						s.resume();
+						await wait(50);
+						setVisibility("hidden");
+						assert(s.settings.paused === true, "hidden tab did not pause");
+						await wait(20);
+						setVisibility("visible");
+						await wait(900);
+						assert(s.settings.paused === false, "slider did not resume when the tab came back");
+					},
+				],
+				[
+					"Autoplay still starts on its own",
+					async () => {
+						const s = makeSlider({ paused: false });
+						await wait(150 + 200 + 100);
+						assert(s.index >= 1, "autoplay never started");
+					},
+				],
+				[
+					"Rapid manual steps during autoplay are queued, then autoplay picks back up",
+					async () => {
+						const s = makeSlider({ paused: false, delay: 300, transition: 400, manualTransition: 100 }, 6);
+						await wait(150 + 300 + 50);
+						assert(s.index >= 1, "setup: autoplay never started");
+						for (let i = 0; i < 4; i++) {
+							s.next(s, true);
+							await wait(30);
+						}
+						await wait(600);
+						const indexAfterClicks = s.index;
+						assert(!s.transitioning || s.transitionIsManual === false, "still mid manual fade long after the clicks");
+						await wait(2000);
+						assert(s.settings.paused === false, "autoplay did not resume after manual steps");
+						assert(s.index !== indexAfterClicks, "autoplay did not move on after manual steps");
+					},
+				],
+				[
+					"Manual next() still works on a paused slider",
+					async () => {
+						const s = makeSlider();
+						await settle();
+						s.next(s, true);
+						assert(s.index === 1, "manual next did not step");
+					},
+				],
+			];
+
+			(async () => {
+				let failed = 0;
+				for (const [name, run] of tests) {
+					const item = document.createElement("li");
+					try {
+						await run();
+						item.className = "pass";
+						item.textContent = "PASS  " + name;
+					} catch (error) {
+						failed++;
+						item.className = "fail";
+						item.textContent = "FAIL  " + name + ": " + error.message;
+					}
+					resultsList.appendChild(item);
+					fakeVisibility = null;
+					while (live.length) {
+						const slider = live.pop();
+						const el = slider.slideshowSelector;
+						slider.destroy();
+						el.remove();
+					}
+				}
+				document.title = (failed ? "FAIL " : "PASS ") + (tests.length - failed) + "/" + tests.length;
+			})();
+		</script>
+	</body>

@@ -1,7 +1,7 @@
 "use strict";
 /* 
 ❤  Heartslider  ❤
-❤ Version 3.6.1 ❤
+❤ Version 3.6.2 ❤
 
 === Steps to Push New Version ===
 1) Update changelog notes in this file and README.
@@ -12,6 +12,7 @@
 CDN link: https://www.jsdelivr.com/package/gh/austenhart/heartslider
 
 === Changelog ===
+3.6.2 - New `goTo(index, { instant: true })` shows a slide at once with no fade. Fixed slideshows freezing for good after `goTo()` was called on the slide already showing. `pause()` now resets a fade in progress even when the slideshow is already paused, so `pause(); goTo(0); pause();` leaves it idle. `resume()` during a fade now takes its first step when the fade ends, instead of sitting still for a whole interval. A slideshow paused from code stays paused when the tab regains focus, mobile stacking ends or a video finishes. Refused steps are now logged in debug mode. Added regression tests (`test/regression.html`).
 3.6.1 - Removed reduced animation setting — was more visually jarring than a normal animation. Rapid prev/next clicks, swipes and arrow keys are now queued instead of dropped, with each queued fade overlapping the one before it. Slides left over from an interrupted fade are now properly hidden. Progress indicators switch instantly during manual navigation. New `container` option to place the counter and progress indicators anywhere in the DOM.
 3.6.0 - Major accessibility improvements. New counter feature, support for picture elements. Fixed small bugs.
 3.5.7 - Fixed progress indicator gap.
@@ -215,6 +216,14 @@ class HeartSlider {
 		this.delayedStartVideoTime = 0;
 		this.kickstarted = false;
 		this.originallyPaused = this.settings.paused;
+		/* Why the slideshow is paused: "external" (pause() or the paused setting), "manual"
+		   (navigation, a resume is scheduled), "video", "visibility", "stack" or "end".
+		   Only a resume() undoes an external pause; the others undo only their own. */
+		this.pausedBy = this.settings.paused ? "external" : null;
+		/* First autoplay step of a resume() that is waiting for a fade to end */
+		this.resumeStepTimer = undefined;
+		/* Bumped by every instant jump, so a fade queued for the next frame knows to stand down */
+		this.jumpCount = 0;
 		this.stackOnMobileResizeHandler = undefined;
 		this.stackModePauseTimer = undefined;
 		this.isStackedOnMobile = false;
@@ -666,7 +675,7 @@ class HeartSlider {
 		}
 		const atStart = !this.settings.loop && target === this.firstIndex;
 		const indexToProgressiveLoad = direction < 0 && !atStart ? this.precedingIndex(target) : undefined;
-		this.pause();
+		this.pause(this, "manual");
 		this.scheduleResume(this.settings.transition + this.settings.delay);
 		this.preloadBehind(indexToProgressiveLoad, direction);
 		/* Skipping the default transition lets this fade start over the one still running */
@@ -682,25 +691,27 @@ class HeartSlider {
 	/* Hide every slide waiting on cleanup that can no longer be seen: faded right out, or
 	   under a fully opaque slide. Overlapping fades finish at different times, so this
 	   checks what is actually on screen and keeps checking until nothing is left. */
+	/* Take a slide off screen: hidden from assistive tech, out of the tab order, display:none. */
+	hideSlide(slide) {
+		this.slidesToHide.delete(slide);
+		slide.classList.remove("heart-leaving");
+		slide.style.zIndex = "";
+		slide.style.transitionDelay = 0 + "ms";
+		slide.style.transitionDuration = 0 + "ms";
+		slide.setAttribute("aria-hidden", "true");
+		slide.setAttribute("tabindex", "-1");
+		// Add display:none for performance after fade completes
+		slide.style.display = "none";
+		const videoElement = slide.querySelector("video");
+		if (videoElement !== null) {
+			videoElement.pause();
+			videoElement.currentTime = 0;
+		}
+	}
 	sweepHiddenSlides() {
 		clearTimeout(this.sweepTimer);
 		this.sweepTimer = undefined;
-		const hide = (slide) => {
-			this.slidesToHide.delete(slide);
-			slide.classList.remove("heart-leaving");
-			slide.style.zIndex = "";
-			slide.style.transitionDelay = 0 + "ms";
-			slide.style.transitionDuration = 0 + "ms";
-			slide.setAttribute("aria-hidden", "true");
-			slide.setAttribute("tabindex", "-1");
-			// Add display:none for performance after fade completes
-			slide.style.display = "none";
-			const videoElement = slide.querySelector("video");
-			if (videoElement !== null) {
-				videoElement.pause();
-				videoElement.currentTime = 0;
-			}
-		};
+		const hide = (slide) => this.hideSlide(slide);
 		let covered = false;
 		for (let position = this.slideStack.length - 1; position >= 0; position--) {
 			const slide = this.slideStack[position];
@@ -849,7 +860,8 @@ class HeartSlider {
 					_this.stackModePauseTimer = undefined;
 				}
 				_this.applyStackModeVideoBehavior(false, _this);
-				if (_this.pausedForStackOnMobile && _this.settings.paused) {
+				/* A pause asked for from outside while stacked still stands */
+				if (_this.pausedForStackOnMobile && _this.settings.paused && _this.pausedBy !== "external") {
 					_this.resume();
 				}
 				_this.pausedForStackOnMobile = false;
@@ -983,6 +995,11 @@ class HeartSlider {
 		/* Changes the duration of the given slide to make sure the video plays through */
 		function adjustSlideTime(videoElement) {
 			if (_this.isStackedOnMobile) {
+				return;
+			}
+			/* Paused from outside (e.g. goTo() on a paused slideshow): there is no autoplay
+			   to hold back, and the timer below would otherwise restart it. */
+			if (_this.settings.paused && _this.pausedBy === "external") {
 				return;
 			}
 			const totalDuration = _this.settings.delay + _this.settings.transition * 2;
@@ -1149,7 +1166,7 @@ class HeartSlider {
 				if (_this.settings.debug) console.log("%cWindow Lost Focus. HeartSlider is Paused.", "font-style: italic; font-size: 0.9em; color: #757575; padding: 0.2em;");
 				// _this.visSlides = { current: targetSlide, previous: prevSlide };
 				// console.log(_this.visSlides);
-				_this.pause();
+				_this.pause(_this, "visibility");
 				let currentSlideOpacity = window.getComputedStyle(targetSlide).opacity;
 				_this.currentSlideProgress = 1 - currentSlideOpacity;
 				if (_this.currentSlideProgress > 0) {
@@ -1173,14 +1190,16 @@ class HeartSlider {
 				targetSlide.style.opacity = "";
 				prevSlide.style.opacity = "";
 				// console.log(`resuming in ${_this.settings.delay * 0.75}ms`);
-				if (!_this.originallyPaused) {
+				/* Only undo a pause the hidden tab caused. A slideshow paused from outside
+				   (say, a hover that ended) stays paused when the tab comes back. */
+				if (!_this.originallyPaused && _this.pausedBy === "visibility") {
 					if (_this.visResumeTimer) clearTimeout(_this.visResumeTimer);
 					const timeToResume = _this.settings.transition * _this.currentSlideProgress + _this.settings.delay;
 					_this.visResumeTimer = setTimeout(() => {
 						// resumeAfterVisChange(_this);
 						targetSlide.style.transitionDuration = "0ms";
 						targetSlide.style.transitionTimingFunction = "";
-						_this.resume();
+						if (_this.settings.paused && _this.pausedBy === "visibility") _this.resume();
 					}, timeToResume);
 				}
 				// return;
@@ -1191,8 +1210,22 @@ class HeartSlider {
 		/* If targetIndex is not a number, then convert it */
 		if (typeof targetIndex !== "number") targetIndex = Number(targetIndex);
 
+		/* Already showing this slide. A plain call has nothing to fade, so it must leave
+		   `transitioning` alone: nothing would clear it, and every later step would be refused. */
+		const requestedIndex = (targetIndex + this.total) % this.total;
+		if (requestedIndex === this.index && this.currentSlide === this.slides[requestedIndex] && !isManuallyCalled && !isFirstSlide && !skipDefaultTransition) {
+			if (this.settings.debug) console.log("HeartSlider: already on slide " + requestedIndex + ", nothing to do.");
+			return false;
+		}
+
 		/* Check if slides are animating, if so, don't run this again. */
-		if (this.transitioning && !skipDefaultTransition) return false;
+		if (this.transitioning && !skipDefaultTransition) {
+			if (this.settings.debug) console.warn("HeartSlider: step to slide " + requestedIndex + " ignored: a transition is still running.");
+			return false;
+		}
+
+		/* An instant jump made after this call, but before its frame comes round, wins */
+		const jumpsAtCall = this.jumpCount;
 
 		/* Set transitioning to true */
 		this.transitioning = true;
@@ -1250,6 +1283,7 @@ class HeartSlider {
 		}
 
 		function changeSlides() {
+			if (_this.jumpCount !== jumpsAtCall) return;
 			const prevSlide = _this.previousSlide;
 			/* Going back to a slide that is still on screen (under the one fading in, say).
 			   Rather than restart it from invisible on top, which skips, it keeps its place
@@ -1316,6 +1350,7 @@ class HeartSlider {
 			if (!revealFromBelow)
 				window.requestAnimationFrame(() => {
 					window.requestAnimationFrame(() => {
+						if (_this.jumpCount !== jumpsAtCall) return;
 						/* add styles to new slide */
 						// _this.currentSlide.style.transitionDelay = 16.6667 + "ms";
 						if (_this.settings.effect === "fadeInOut") {
@@ -1389,10 +1424,13 @@ class HeartSlider {
 			}
 
 			// console.log(duration * prevSlideProgress);
-			// End the transition when the slide changed, on the first slide, or when a cut-short fade was sped up
+			/* Always leave a timer to clear `transitioning`, or the slideshow can stick.
+			   It waits out the fade when the slide changed, on the first slide, or when a
+			   cut-short fade was sped up. Otherwise there is nothing to wait for. */
 			const slideChanged = prevSlide !== _this.currentSlide;
-			if (slideChanged || isFirstSlide || skipDefaultTransition) {
-				_this.transitionEndTimer = setTimeout(() => {
+			const hasFadeToWaitFor = slideChanged || isFirstSlide || skipDefaultTransition;
+			_this.transitionEndTimer = setTimeout(
+				() => {
 					if (isFirstSlide) {
 						prevSlide.style.transitionDelay = 0 + "ms";
 						prevSlide.style.transitionDuration = 0 + "ms";
@@ -1403,13 +1441,9 @@ class HeartSlider {
 					_this.transitionEndTimer = undefined;
 					/* The fade is done, so carry on to wherever rapid input was heading */
 					_this.playQueuedStep();
-					// if (_this.slideInterval) {
-					// 	_this.next(_this, false);
-					// 	console.log("lets go");
-					// }
-					// console.log("complete");
-				}, duration * prevSlideProgress);
-			}
+				},
+				hasFadeToWaitFor ? duration * prevSlideProgress : 0,
+			);
 		}
 		window.requestAnimationFrame(changeSlides);
 	}
@@ -1710,7 +1744,7 @@ class HeartSlider {
 
 		if (isManuallyCalled === true) {
 			/* This triggers if a manual transition is called during a delay or pause */
-			_this.pause();
+			_this.pause(_this, "manual");
 			// Resume after default transition + delay
 			_this.scheduleResume(_this.settings.transition + _this.settings.delay);
 			_this.preloadBehind(indexToProgressiveLoad, direction);
@@ -1732,17 +1766,20 @@ class HeartSlider {
 			isManuallyCalled ? _this.settings.manualTransition / 2 : _this.settings.transition,
 		);
 	}
-	clearAllTimers(destroyingSlideshow = false) {
+	/* Stop autoplay and everything that belongs to a fade in progress, leaving the slider
+	   idle. Loading, delayed-start and stack-mode timers are left alone. The fade itself
+	   finishes on screen; the cleanup sweep still tidies up after it. */
+	clearTransitionTimers() {
 		clearInterval(this.slideInterval);
+		this.slideInterval = undefined;
+		clearTimeout(this.resumeStepTimer);
+		this.resumeStepTimer = undefined;
 		clearTimeout(this.transitioningTimer);
+		this.transitioningTimer = undefined;
 		clearTimeout(this.transitionEndTimer);
+		this.transitionEndTimer = undefined;
 		clearTimeout(this.overlapTimer);
 		this.overlapTimer = undefined;
-		if (this.delayStartTimer && !this.delayStartComplete && this.delayStartStartedAt) {
-			const elapsedDelayStart = Date.now() - this.delayStartStartedAt;
-			this.delayStartRemaining = Math.max(this.delayStartRemaining - elapsedDelayStart, 0);
-		}
-		this.transitionEndTimer = undefined;
 		// Ensure transitioning flag is always reset when timers are cleared,
 		// since both transitioningTimer and transitionEndTimer are responsible for resetting it.
 		this.transitioning = false;
@@ -1752,6 +1789,96 @@ class HeartSlider {
 			this.markActiveIndicator(this.index, true);
 			this.updateCounter(this.index);
 		}
+	}
+	/* `transitioning` is only ever cleared by a timer. If it is still set well after the
+	   fade should have ended and no timer is left to clear it, it is stale: drop it. */
+	clearStaleTransition() {
+		if (!this.transitioning) return;
+		if (this.transitionEndTimer !== undefined || this.transitioningTimer !== undefined) return;
+		const elapsed = Date.now() - (this.transitionStartTime || 0);
+		if (elapsed < (this.transitionDuration || 0) + 100) return;
+		if (this.settings.debug) console.warn("HeartSlider: cleared a transition that had nothing left to end it.");
+		this.transitioning = false;
+	}
+	/* Show a slide at once, with no fade. Cuts short any fade in progress and hides
+	   every other slide in the same tick, so `transitioning` is never left set. */
+	jumpToSlide(targetIndex) {
+		const target = ((Number(targetIndex) % this.total) + this.total) % this.total;
+		const targetSlide = this.slides[target];
+		if (!targetSlide) return false;
+		const slideChanged = this.currentSlide !== targetSlide;
+
+		/* Cancel the fade in progress, any queued input, and fades still waiting for their frame */
+		this.jumpCount++;
+		clearTimeout(this.transitioningTimer);
+		this.transitioningTimer = undefined;
+		clearTimeout(this.transitionEndTimer);
+		this.transitionEndTimer = undefined;
+		clearTimeout(this.overlapTimer);
+		this.overlapTimer = undefined;
+		clearTimeout(this.sweepTimer);
+		this.sweepTimer = undefined;
+		this.overlapReady = true;
+		this.queuedIndex = undefined;
+		this.transitioning = false;
+		this.transitionIsManual = false;
+		this.transitionStartTime = Date.now();
+		this.transitionDuration = 0;
+
+		this.previousSlide = this.currentSlide || this.slides[this.index];
+		this.currentSlide = targetSlide;
+		this.index = target;
+
+		this.markActiveIndicator(target, true);
+		this.updateCounter(target);
+		this.progressiveLoad(target);
+		if (this.settings.progressive) {
+			for (let i = 1; i <= this.settings.progressive; i++) {
+				this.progressiveLoad(this.lookaheadIndex(target, i));
+			}
+		}
+
+		/* Everything else still on screen goes straight away */
+		for (const slide of this.slides) {
+			if (slide === targetSlide) continue;
+			const onScreen = slide.style.display !== "none" || slide.classList.contains("active") || this.slidesToHide.has(slide) || this.slideStack.includes(slide);
+			if (!onScreen) continue;
+			slide.classList.remove("active");
+			slide.style.opacity = "";
+			this.hideSlide(slide);
+		}
+		this.slidesToHide.clear();
+		this.slideStack = [targetSlide];
+
+		/* With no transition-property the browser drops any fade in progress and shows the
+		   end state. Read the style back so that lands before the transition is restored. */
+		targetSlide.style.display = "";
+		targetSlide.style.opacity = "";
+		targetSlide.style.transition = "none";
+		targetSlide.classList.remove("heart-leaving");
+		targetSlide.classList.add("active");
+		targetSlide.removeAttribute("aria-hidden");
+		targetSlide.removeAttribute("tabindex");
+		void window.getComputedStyle(targetSlide).opacity;
+		targetSlide.style.transition = "";
+		targetSlide.style.transitionDelay = 0 + "ms";
+		targetSlide.style.transitionDuration = 0 + "ms";
+		this.restackSlides();
+
+		if (slideChanged) {
+			const videoElement = targetSlide.querySelector("video");
+			if (videoElement !== null) this.playSlideVideo(videoElement);
+			if (this.transitionStart) this.transitionStart(this);
+			if (this.transitionEnd) this.transitionEnd(this);
+		}
+		return true;
+	}
+	clearAllTimers(destroyingSlideshow = false) {
+		if (this.delayStartTimer && !this.delayStartComplete && this.delayStartStartedAt) {
+			const elapsedDelayStart = Date.now() - this.delayStartStartedAt;
+			this.delayStartRemaining = Math.max(this.delayStartRemaining - elapsedDelayStart, 0);
+		}
+		this.clearTransitionTimers();
 		clearTimeout(this.progressiveLoadTimer);
 		clearTimeout(this.kickstartProgressiveTimer);
 		clearTimeout(this.kickstartProgressiveLoadTimer);
@@ -1883,20 +2010,54 @@ class HeartSlider {
 			}, 100);
 		}
 	};
-	goTo = function (jumpToIndex) {
-		if (jumpToIndex + 1 <= this.total) {
-			// this.pause();
-			this.goToSlide(jumpToIndex);
-		} else {
+	/* goTo(index) fades to a slide; goTo(index, { instant: true }) shows it straight away.
+	   Negative indexes count back from the end. Returns false if nothing changed. */
+	goTo = function (jumpToIndex, options = {}) {
+		const requested = Number(jumpToIndex);
+		if (!Number.isInteger(requested) || requested >= this.total || requested < -this.total) {
 			if (this.settings.debug) console.warn("Attempting to go to a slide that does not exist.", "Slide requested: " + jumpToIndex + " of " + this.total);
+			return false;
 		}
-		if (this.settings.debug) console.log(jumpToIndex + 1 <= this.total);
+		if (options && options.instant) {
+			return this.jumpToSlide(requested);
+		}
+		/* goToSlide returns false when it is already there or a fade is still running */
+		return this.goToSlide(requested) !== false;
 	};
+	/* Start the autoplay interval, taking the first step now. */
+	startAutoplay() {
+		const _this = this;
+		clearInterval(this.slideInterval);
+		this.slideInterval = setInterval(function () {
+			// Must be in a rAF to allow for transitionEnd to complete (~1/60th of a second delay)
+			window.requestAnimationFrame(() => {
+				_this.next(_this, false);
+			});
+		}, this.settings.delay + this.settings.transition);
+		this.next(this, false);
+	}
+	/* A fade is still on screen, so a step now would be refused. Wait for it to end
+	   instead, then start autoplay from there. */
+	deferResumeStep() {
+		clearTimeout(this.resumeStepTimer);
+		const remaining = Math.max((this.transitionStartTime || 0) + (this.transitionDuration || 0) - Date.now(), 0);
+		/* Two frames of slack: the fade's own end timer is set a frame after it starts */
+		this.resumeStepTimer = setTimeout(() => {
+			this.resumeStepTimer = undefined;
+			if (this.settings.paused) return;
+			this.clearStaleTransition();
+			if (this.transitioning) {
+				this.deferResumeStep();
+				return;
+			}
+			this.startAutoplay();
+		}, remaining + 34);
+	}
 	next = function (_this = this, isManuallyCalled = false) {
 		if (isManuallyCalled && _this.queueStep(1)) return;
 		/* Without loop, stop at the end of the run instead of wrapping to the start */
 		if (!_this.settings.loop && _this.upcomingIndex(_this.index) === _this.firstIndex) {
-			_this.pause();
+			_this.pause(_this, "end");
 			return;
 		}
 		var nextIndex = _this.advanceIndex(1);
@@ -1922,6 +2083,7 @@ class HeartSlider {
 			_this.settings.paused = false;
 			_this.originallyPaused = false;
 		}
+		_this.pausedBy = null;
 		if (_this.hasDelayedStartPending()) {
 			_this.scheduleStart();
 			return;
@@ -1936,18 +2098,21 @@ class HeartSlider {
 			}
 		}
 
-		// _this.goToSlide(nextSlideIndex);
-		if (this.slideInterval) clearInterval(this.slideInterval);
+		clearInterval(_this.slideInterval);
+		_this.slideInterval = undefined;
+		clearTimeout(_this.resumeStepTimer);
+		_this.resumeStepTimer = undefined;
 
-		this.slideInterval = setInterval(function () {
-			// Must be in a rAF to allow for transitionEnd to complete (~1/60th of a second delay)
-			window.requestAnimationFrame(() => {
-				_this.next(_this, false);
-			});
-		}, _this.settings.delay + _this.settings.transition);
+		/* A fade still running (a goTo() just before, say) would refuse the first step and
+		   leave the slideshow sitting idle for a whole interval. Take that step when it ends. */
+		_this.clearStaleTransition();
+		if (_this.transitioning) {
+			_this.deferResumeStep();
+			return;
+		}
 
 		// Immediately go to the next slide when resuming, then set interval for subsequent slides. This prevents a long wait if resuming near the end of a slide duration.
-		_this.next(_this, false);
+		_this.startAutoplay();
 	};
 	// Helper to consistently schedule resume after a delay
 	scheduleResume = function (delayMs, _this = this) {
@@ -1955,18 +2120,47 @@ class HeartSlider {
 			if (_this.manualTimeout) {
 				clearTimeout(_this.manualTimeout);
 			}
+			/* This resume takes over from one still waiting on a fade */
+			clearTimeout(_this.resumeStepTimer);
+			_this.resumeStepTimer = undefined;
+			/* From here on the slideshow is only paused until this fires */
+			if (_this.settings.paused) _this.pausedBy = "manual";
 			_this.manualTimeout = setTimeout(() => {
 				_this.resume();
 			}, delayMs);
 		}
 	};
+	/* `source` says why: "external" for calls from outside, the rest are internal (see pausedBy).
+	   An internal pause can take over from another internal one, never from an outside one. */
 	pause = function (_this = this, source = "external") {
 		if (source !== "video") {
 			_this.pauseRequestedByVideo = false;
 		}
+		/* A resume still pending from manual navigation would quietly undo this pause.
+		   Manual steps schedule a new one straight after, and a video slide reads it for its timing. */
+		if (source !== "manual" && source !== "video") {
+			clearTimeout(_this.manualTimeout);
+			_this.manualTimeout = undefined;
+		}
 		if (!_this.settings.paused) {
 			_this.settings.paused = true;
-			this.clearAllTimers();
+			_this.pausedBy = source;
+			_this.clearAllTimers();
+			return;
+		}
+		/* Already paused */
+		if (source === "external") {
+			_this.pausedBy = "external";
+			/* Still stop whatever a goTo() started since the last pause, so that
+			   pause(); goTo(0); pause(); really leaves the slider idle. */
+			_this.clearTransitionTimers();
+			clearTimeout(_this.kickoffTimer);
+			clearTimeout(_this.videoSlideTimer);
+			clearTimeout(_this.visResumeTimer);
+		} else if (_this.pausedBy !== "external" && _this.pausedBy !== "stack" && _this.pausedBy !== "end") {
+			_this.pausedBy = source;
+			/* The tab coming back resumes it now, so the video's own resume is not needed */
+			if (source === "visibility") clearTimeout(_this.videoSlideTimer);
 		}
 	};
 }

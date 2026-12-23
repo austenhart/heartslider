@@ -2,7 +2,7 @@
 
 ### A Minimalist JavaScript Slideshow
 
-##### Version 3.6.1
+##### Version 3.6.2
 
 '''''''''''''''''
 
@@ -39,6 +39,22 @@ Settings worth knowing:
 Passing an options object for a grouped setting turns that feature on, so
 `counter: { separator: " of " }` is enough. To pass options while leaving a feature off,
 say so explicitly: `stackOnMobile: { enable: false, threshold: 900 }`.
+
+Controlling a slideshow from code:
+
+```js
+const slider = new HeartSlider({ slideshow: el, paused: true });
+
+slider.resume(); // start autoplay; if a fade is running, the first step waits for it to end
+slider.pause(); // stop autoplay and any fade timers; safe to call when already paused
+slider.goTo(2); // fade to slide 2 (returns false if already there or mid-fade)
+slider.goTo(0, { instant: true }); // show slide 0 at once, cutting any fade short
+```
+
+`pause(); goTo(0, { instant: true });` rewinds a hidden slideshow (after a hover ends, say)
+so that the next `resume()` starts cleanly from the first slide. A slideshow you paused stays
+paused until you call `resume()`: switching tabs, mobile stacking or a video ending will not
+restart it.
 
 Placing the counter and indicators elsewhere:
 
@@ -101,21 +117,22 @@ read-only. The older `--gutter` property is still honoured if you were overridin
 
 Other custom properties:
 
-| Property                                                   | Default                     | What it does                                                |
-| ---------------------------------------------------------- | --------------------------- | ----------------------------------------------------------- |
-| `--arrow-inset`                                            | `4em`                       | How far the prev/next arrows sit inside the slideshow edge. |
-| `--arrow-size`                                             | `1.35em`                    | Size of the arrow glyph.                                    |
-| `--arrow-color`                                            | `#fff`                      | Arrow color.                                                |
-| `--counter-color` / `--counter-size` / `--counter-opacity` | `#fff` / `0.875rem` / `0.8` | Slide counter appearance.                                   |
-| `--focus-ring-color` / `--focus-ring-width`                | `rgba(255,255,255,.5)` / `1px` | Keyboard focus ring.                                     |
+| Property                                                   | Default                        | What it does                                                |
+| ---------------------------------------------------------- | ------------------------------ | ----------------------------------------------------------- |
+| `--arrow-inset`                                            | `4em`                          | How far the prev/next arrows sit inside the slideshow edge. |
+| `--arrow-size`                                             | `1.35em`                       | Size of the arrow glyph.                                    |
+| `--arrow-color`                                            | `#fff`                         | Arrow color.                                                |
+| `--counter-color` / `--counter-size` / `--counter-opacity` | `#fff` / `0.875rem` / `0.8`    | Slide counter appearance.                                   |
+| `--focus-ring-color` / `--focus-ring-width`                | `rgba(255,255,255,.5)` / `1px` | Keyboard focus ring.                                        |
 
 Arrows and indicators are positioned relative to the slideshow, not the viewport, so an
 embedded or narrow slideshow lays out the same as a full-bleed one.
 
 Change Log:
 
-#### Last Updated: October 22, 2026
+#### Last Updated: December 23, 2026
 
+- 3.6.2 - New `goTo(index, { instant: true })` shows a slide at once with no fade. Fixed slideshows freezing for good after `goTo()` was called on the slide already showing. `pause()` now resets a fade in progress even when the slideshow is already paused, so `pause(); goTo(0); pause();` leaves it idle. `resume()` during a fade now takes its first step when the fade ends, instead of sitting still for a whole interval. A slideshow paused from code stays paused when the tab regains focus, mobile stacking ends or a video finishes. Refused steps are now logged in debug mode. Added regression tests (`test/regression.html`).
 - 3.6.1 - Removed reduced animation setting — was more visually jarring than a normal animation. Rapid prev/next clicks, swipes and arrow keys are now queued instead of dropped, with each queued fade overlapping the one before it. Slides left over from an interrupted fade are now properly hidden. Progress indicators switch instantly during manual navigation. New `container` option to place the counter and progress indicators anywhere in the DOM.
 - 3.6.0 - Major accessibility improvements. New counter feature, support for picture elements. Fixed small bugs.
 - 3.5.7 - Fixed progress indicator gap.
